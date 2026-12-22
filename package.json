@@ -1,0 +1,32 @@
+{
+  "name": "medibook-server",
+  "version": "1.0.0",
+  "description": "MediBook doctor appointment booking API — Express + MongoDB",
+  "main": "index.js",
+  "scripts": {
+    "dev": "nodemon index.js",
+    "start": "node index.js",
+    "seed": "node seed.js"
+  },
+  "keywords": [
+    "medibook",
+    "express",
+    "mongodb",
+    "stripe",
+    "jwt"
+  ],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "jose": "^6.3.1",
+    "mongodb": "^8.0.0",
+    "stripe": "^23.4.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14"
+  }
+}
