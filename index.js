@@ -41,6 +41,14 @@ const stripe = process.env.STRIPE_SECRET_KEY
   ? new Stripe(process.env.STRIPE_SECRET_KEY)
   : null;
 
+const allowedOrigins = CLIENT_URL.split(",")
+  .map((url) => url.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+
+// The public origin of the frontend app (first entry of CLIENT_URL).
+// Used to build Stripe redirect URLs and to fetch Better Auth's JWKS.
+const APP_URL = allowedOrigins[0] || "http://localhost:3000";
+
 // ============================================================
 // 3. INITIALIZE MONGODB CLIENT
 // ============================================================
@@ -117,14 +125,15 @@ async function createIndexes() {
 
 const app = express();
 
+// Do not advertise the framework in response headers.
+app.disable("x-powered-by");
+
 // ============================================================
 // 6. CORS + BODY PARSING
 // ------------------------------------------------------------
 // The Stripe webhook MUST be registered BEFORE express.json().
 // Stripe signs the raw request body, so we keep it as a Buffer.
 // ============================================================
-
-const allowedOrigins = CLIENT_URL.split(",").map((url) => url.trim());
 
 app.use(
   cors({
@@ -165,9 +174,17 @@ app.post(
     }
 
     try {
-      if (event.type === "checkout.session.completed") {
+      if (
+        event.type === "checkout.session.completed" ||
+        event.type === "checkout.session.async_payment_succeeded"
+      ) {
         const session = event.data.object;
-        await confirmPaymentFromStripeSession(session);
+        // Delayed payment methods can complete the session while still
+        // unpaid. Only a session Stripe reports as paid may confirm an
+        // appointment — otherwise we wait for async_payment_succeeded.
+        if (session.payment_status === "paid") {
+          await confirmPaymentFromStripeSession(session);
+        }
       }
 
       if (event.type === "checkout.session.expired") {
@@ -213,6 +230,32 @@ function cleanImageUrl(value) {
   const url = cleanText(value, 500);
   return /^https:\/\/[^\s]+$/i.test(url) ? url : "";
 }
+
+// Public doctor listings/profiles never need the doctor's contact email or
+// internal user id. Keeping them out of public responses avoids leaking them.
+function publicDoctor(doctor) {
+  if (!doctor) return doctor;
+  const { email, userId, ...safe } = doctor;
+  return safe;
+}
+
+// Public reviews never expose account ids of the patient or the doctor.
+function publicReview(review) {
+  if (!review) return review;
+  const { patientId, patientEmail, doctorUserId, ...safe } = review;
+  return safe;
+}
+
+// Shared list of valid clinic days for doctor profiles and availability.
+const VALID_DAYS = [
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+  "Sunday",
+];
 
 function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -306,9 +349,7 @@ function lastSixMonths() {
 //   4. Stores the fresh user in req.user and calls next().
 // ============================================================
 
-const JWKS = createRemoteJWKSet(
-  new URL(`${CLIENT_URL}/api/auth/jwks`),
-);
+const JWKS = createRemoteJWKSet(new URL(`${APP_URL}/api/auth/jwks`));
 
 // Make sure the user document has the fields our app needs.
 // Better Auth creates the document; Express adds role/status.
@@ -335,7 +376,7 @@ async function ensureUserRecord(payload) {
       name: cleanText(payload.name, 120) || "MediBook user",
       email,
       emailVerified: Boolean(payload.emailVerified),
-      image: cleanText(payload.image, 500) || null,
+      image: cleanImageUrl(payload.image) || null,
       role: isAdminEmail ? "admin" : null,
       status: "active",
       createdAt: new Date(),
@@ -377,7 +418,12 @@ const verifyToken = async (req, res, next) => {
     let payload;
 
     try {
-      const verified = await jwtVerify(token, JWKS);
+      // Also require the issuer and audience that Better Auth signs into
+      // its tokens, so a JWT minted for another origin is never accepted.
+      const verified = await jwtVerify(token, JWKS, {
+        issuer: allowedOrigins,
+        audience: allowedOrigins,
+      });
       payload = verified.payload;
     } catch {
       // Expired or invalid token. We do not expose the internal reason.
@@ -505,8 +551,12 @@ app.post("/api/users/sync", verifyToken, async (req, res) => {
     const update = { updatedAt: new Date() };
 
     // A role is chosen only once. After that, only an admin can change it.
-    if (!user.role && ["patient", "doctor"].includes(requestedRole)) {
-      update.role = requestedRole;
+    // Accounts without a role yet (for example Google sign-ups) default to
+    // patient so the stored role always matches what the API reports.
+    if (!user.role) {
+      update.role = ["patient", "doctor"].includes(requestedRole)
+        ? requestedRole
+        : "patient";
     }
 
     if (!user.status) update.status = "active";
@@ -678,7 +728,9 @@ app.get("/api/doctors", async (req, res) => {
       .limit(limit)
       .toArray();
 
-    return res.json(paginationResult(items, total, page, limit));
+    return res.json(
+      paginationResult(items.map(publicDoctor), total, page, limit),
+    );
   } catch (error) {
     console.error("GET /api/doctors error:", error);
     return sendError(res, 500, "Could not load doctors.");
@@ -707,7 +759,7 @@ app.get("/api/doctors/featured", async (req, res) => {
       .sort({ rating: -1, reviewCount: -1 })
       .limit(4)
       .toArray();
-    return res.json({ items });
+    return res.json({ items: items.map(publicDoctor) });
   } catch (error) {
     console.error("GET featured doctors error:", error);
     return sendError(res, 500, "Could not load featured doctors.");
@@ -743,7 +795,7 @@ app.get("/api/doctors/:id", async (req, res) => {
 
     if (!doctor) return sendError(res, 404, "Doctor not found.");
 
-    return res.json({ doctor });
+    return res.json({ doctor: publicDoctor(doctor) });
   } catch (error) {
     console.error("GET /api/doctors/:id error:", error);
     return sendError(res, 500, "Could not load the doctor.");
@@ -801,7 +853,9 @@ app.get("/api/doctors/:id/reviews", async (req, res) => {
       .limit(limit)
       .toArray();
 
-    return res.json(paginationResult(items, total, page, limit));
+    return res.json(
+      paginationResult(items.map(publicReview), total, page, limit),
+    );
   } catch (error) {
     console.error("GET doctor reviews error:", error);
     return sendError(res, 500, "Could not load reviews.");
@@ -817,7 +871,7 @@ app.get("/api/reviews/featured", async (req, res) => {
       .sort({ rating: -1, createdAt: -1 })
       .limit(6)
       .toArray();
-    return res.json({ items });
+    return res.json({ items: items.map(publicReview) });
   } catch (error) {
     console.error("GET featured reviews error:", error);
     return sendError(res, 500, "Could not load testimonials.");
@@ -845,7 +899,9 @@ app.post("/api/doctors", verifyToken, verifyDoctor, async (req, res) => {
     const experienceYears = Number(req.body?.experienceYears);
     const consultationFee = Number(req.body?.consultationFee);
     const availableDays = Array.isArray(req.body?.availableDays)
-      ? req.body.availableDays.map((day) => cleanText(day, 20)).filter(Boolean)
+      ? req.body.availableDays
+          .map((day) => cleanText(day, 20))
+          .filter((day) => VALID_DAYS.includes(day))
       : [];
     const availableSlots = Array.isArray(req.body?.availableSlots)
       ? req.body.availableSlots
@@ -872,7 +928,7 @@ app.post("/api/doctors", verifyToken, verifyDoctor, async (req, res) => {
       userId: req.user.id,
       name: req.user.name,
       email: req.user.email,
-      image: cleanText(req.body?.image, 500) || req.user.image || null,
+      image: cleanImageUrl(req.body?.image) || req.user.image || null,
       specialization,
       qualifications,
       experienceYears,
@@ -956,7 +1012,7 @@ app.patch("/api/doctors/me", verifyToken, verifyDoctor, async (req, res) => {
     }
 
     if (req.body?.image !== undefined) {
-      update.image = cleanText(req.body.image, 500) || null;
+      update.image = cleanImageUrl(req.body.image) || null;
     }
 
     await doctors.updateOne({ _id: doctor._id }, { $set: update });
@@ -980,20 +1036,10 @@ app.patch(
 
       if (!doctor) return sendError(res, 404, "Doctor profile not found.");
 
-      const validDays = [
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-        "Sunday",
-      ];
-
       const availableDays = Array.isArray(req.body?.availableDays)
         ? [...new Set(req.body.availableDays)]
             .map((day) => cleanText(day, 20))
-            .filter((day) => validDays.includes(day))
+            .filter((day) => VALID_DAYS.includes(day))
         : [];
 
       const availableSlots = Array.isArray(req.body?.availableSlots)
@@ -1008,6 +1054,36 @@ app.patch(
       }
       if (availableSlots.length === 0) {
         return sendError(res, 400, "Choose at least one time slot.");
+      }
+
+      // Business rule: a day or time slot that still has an upcoming
+      // (pending or approved) appointment cannot be removed, otherwise
+      // that booking would point at a slot the doctor no longer offers.
+      const upcoming = await db
+        .collection("appointments")
+        .find(
+          {
+            doctorUserId: req.user.id,
+            active: true,
+            status: { $in: ["pending", "approved"] },
+            date: { $gte: todayString() },
+          },
+          { projection: { date: 1, time: 1 } },
+        )
+        .toArray();
+
+      const blockedBooking = upcoming.find(
+        (booking) =>
+          !availableDays.includes(dayNameFromDate(booking.date)) ||
+          !availableSlots.includes(booking.time),
+      );
+
+      if (blockedBooking) {
+        return sendError(
+          res,
+          409,
+          `You still have an upcoming appointment on ${blockedBooking.date} at ${blockedBooking.time}. Keep ${dayNameFromDate(blockedBooking.date)} and ${blockedBooking.time} available, or wait until that appointment is completed or cancelled.`,
+        );
       }
 
       await doctors.updateOne(
@@ -1487,6 +1563,12 @@ async function confirmPaymentFromStripeSession(session) {
     return payment;
   }
 
+  // Defence in depth: never confirm a session that Stripe reports as unpaid
+  // (for example a delayed payment method that completed without paying).
+  if (session.payment_status && session.payment_status !== "paid") {
+    return null;
+  }
+
   // Security: verify amount and currency against the database.
   const expectedAmount = Math.round(payment.amount * 100);
   const receivedAmount = session.amount_total;
@@ -1637,8 +1719,8 @@ app.post("/api/payments/checkout", verifyToken, verifyPatient, async (req, res) 
         paymentId: payment._id.toString(),
         patientId: String(req.user.id),
       },
-      success_url: `${CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${CLIENT_URL}/payment/cancel?appointment_id=${appointmentId.toString()}`,
+      success_url: `${APP_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${APP_URL}/payment/cancel?appointment_id=${appointmentId.toString()}`,
     });
 
     await payments.updateOne(
@@ -2676,10 +2758,22 @@ app.post("/api/uploads/image", verifyToken, async (req, res) => {
     const data = await response.json();
 
     if (!data.success) {
-      return sendError(res, 502, "The image service rejected the upload.");
+      console.error(
+        "ImgBB upload rejected:",
+        data?.error?.message || `HTTP ${response.status}`,
+      );
+      return sendError(
+        res,
+        502,
+        "The image service rejected the upload. Please try a different image or try again later.",
+      );
     }
 
-    return res.json({ url: data.data.url });
+    // Validate the returned URL too: only https links may be stored/served.
+    const url = cleanImageUrl(data.data?.url);
+    if (!url) return sendError(res, 502, "The image service returned an invalid URL.");
+
+    return res.json({ url });
   } catch (error) {
     console.error("Image upload error:", error);
     return sendError(res, 500, "Could not upload the image.");

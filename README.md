@@ -113,16 +113,16 @@ GET  /api/auth/jwks           ◀── fetched & cached by jose
 
 ## API reference
 
-Base URL: `http://localhost:5000`. Errors: `{ "message": "..." }`. List endpoints accept `page` and `limit` (max 50) and return `{ items, total, page, limit, totalPages }` unless noted. Access codes: **P** public, **A** any signed-in user.
+Base URL: `http://localhost:5000`. Errors: `{ "message": "..." }`. List endpoints accept `page` and `limit` (max 50) and return `{ items, total, page, limit, totalPages }` unless noted. Access codes: **P** public, **A** any signed-in user. Public doctor responses omit `email` and `userId`; public review responses omit `patientId`, `patientEmail` and `doctorUserId`.
 
 ### Health & users
 
 | Method | Endpoint | Access | Description |
 | --- | --- | --- | --- |
 | GET | `/api/health` | P | `{ status, database, stripe, time }` |
-| POST | `/api/users/sync` | A | Set initial role (`patient` or `doctor`) on first sign-in; admin emails are auto-promoted |
+| POST | `/api/users/sync` | A | Set initial role (`patient` or `doctor`) on first sign-in; accounts without a role default to `patient`; stores an optional `https://` profile photo URL. Admin emails are auto-promoted |
 | GET | `/api/users/me` | A | Current user + doctor profile (if any) |
-| PATCH | `/api/users/me` | A | Update own name, phone, image |
+| PATCH | `/api/users/me` | A | Update own name, phone, image (`image` must be `https://`; other values ignored) |
 
 ### Public discovery & stats
 
@@ -144,7 +144,7 @@ Base URL: `http://localhost:5000`. Errors: `{ "message": "..." }`. List endpoint
 | GET | `/api/doctors/me` | Doctor | Own doctor profile *(declared before `/api/doctors/:id` on purpose)* |
 | POST | `/api/doctors` | Doctor | Create profile |
 | PATCH | `/api/doctors/me` | Doctor | Update profile fields |
-| PATCH | `/api/doctors/me/availability` | Doctor | Update `availableDays` and `availableSlots` |
+| PATCH | `/api/doctors/me/availability` | Doctor | Update `availableDays` and `availableSlots`; returns `409` when removing a day/slot that still has an upcoming `pending`/`approved` appointment |
 | DELETE | `/api/doctors/me` | Doctor | Delete own profile |
 | GET | `/api/doctors/me/appointments` | Doctor | Own appointments — `status`, `search`, `page`, `limit` |
 
@@ -155,7 +155,7 @@ Base URL: `http://localhost:5000`. Errors: `{ "message": "..." }`. List endpoint
 | POST | `/api/appointments` | Patient | Book (`doctorId`, `date`, `time`, `reason`). Server validates everything; 409 if the slot is taken (also enforced by a partial unique index) |
 | GET | `/api/appointments/my` | Patient | Own appointments — `status`, `paymentStatus`, `search`, `sort`, `page`, `limit` |
 | GET | `/api/appointments/:id` | Owner / Doctor / Admin | Single appointment (403 otherwise) |
-| PATCH | `/api/appointments/:id` | Patient (owner) | Edit own `pending` appointment (re-checks the slot) |
+| PATCH | `/api/appointments/:id` | Patient (owner) | Edit the `reason` of own `pending` appointment (date/time are not changed) |
 | PATCH | `/api/appointments/:id/cancel` | Patient (owner) / Admin | Cancel (releases the slot, `cancelledBy`); a paid appointment stays paid until refunded by an admin |
 | PATCH | `/api/appointments/:id/status` | Doctor (owner) / Admin | `approved` (pending + paid only), `declined` (releases slot), `completed` (approved and only after date/time) |
 | DELETE | `/api/appointments/:id` | Patient (owner) only | Delete own appointment; only `cancelled` or `declined` records |
@@ -165,10 +165,10 @@ Base URL: `http://localhost:5000`. Errors: `{ "message": "..." }`. List endpoint
 | Method | Endpoint | Access | Description |
 | --- | --- | --- | --- |
 | POST | `/api/payments/checkout` | Patient | Create/reuse a pending payment + Stripe Checkout Session → `{ checkoutUrl, paymentId }` |
-| GET | `/api/payments/verify?session_id=...` | Patient | Server asks Stripe, checks amount & currency, confirms payment idempotently |
-| POST | `/api/payments/webhook` | Stripe | Raw-body signature verification; handles `checkout.session.completed` and `checkout.session.expired`; 503 if `STRIPE_WEBHOOK_SECRET` is missing |
+| GET | `/api/payments/verify?session_id=...` | Patient (owner) / Admin | Server asks Stripe, checks amount & currency, confirms payment idempotently |
+| POST | `/api/payments/webhook` | Stripe | Raw-body signature verification; handles `checkout.session.completed`, `checkout.session.async_payment_succeeded` (confirms only when `payment_status === "paid"`) and `checkout.session.expired`; 503 if `STRIPE_WEBHOOK_SECRET` is missing |
 | GET | `/api/payments/my` | Patient | Own payments — `status`, `search`, `page`, `limit` |
-| GET | `/api/payments/:id/receipt` | Owner / Doctor / Admin | `{ payment, appointment }` for the receipt page |
+| GET | `/api/payments/:id/receipt` | Owner / Admin | `{ payment, appointment }` for the receipt page |
 
 ### Reviews, stats, uploads, notifications
 
@@ -177,7 +177,7 @@ Base URL: `http://localhost:5000`. Errors: `{ "message": "..." }`. List endpoint
 | POST | `/api/reviews` | Patient | Review own `completed` appointment (one per appointment; 409 on duplicate) |
 | GET | `/api/reviews/my` | Patient | Own reviews |
 | PATCH | `/api/reviews/:id` | Patient (owner) | Edit review; doctor rating recalculated |
-| DELETE | `/api/reviews/:id` | Patient (owner) | Delete review; doctor rating recalculated |
+| DELETE | `/api/reviews/:id` | Patient (owner) / Admin | Delete review; doctor rating recalculated |
 | GET | `/api/stats/patient` | Patient | Patient dashboard stats |
 | GET | `/api/stats/doctor` | Doctor | Doctor dashboard stats + 6-month chart data |
 | GET | `/api/stats/admin` | Admin | Admin dashboard stats (revenue by month, status breakdown, etc.) |
@@ -243,7 +243,7 @@ Database: **`MediBook`**. The Express app owns `doctors`, `appointments`, `payme
 
 ## Design decisions
 
-- **Independent JWT verification in Express (`jose` + JWKS)** instead of sharing Better Auth secrets or sessions. Express trusts only tokens signed by the issuer's published keys.
+- **Independent JWT verification in Express (`jose` + JWKS)** instead of sharing Better Auth secrets or sessions. Express trusts only tokens signed by the issuer's published keys and pins `iss`/`aud` to the allowed `CLIENT_URL` origin(s).
 - **Roles/status from MongoDB on every request** — revocation and role changes are instant; blocking removes sessions too.
 - **Native MongoDB driver** — explicit queries, aggregations and indexes (as requested); statistics are real aggregation results.
 - **Database-level invariant for slot uniqueness** — a partial unique index, not just an application check.
@@ -259,7 +259,8 @@ Database: **`MediBook`**. The Express app owns `doctors`, `appointments`, `payme
 
 - An end-to-end assertion script (outside the repo) exercised **93 checks** against the live API and Better Auth: health, public discovery filters/sort/pagination, availability, user sync, validation errors, ownership (403s), double-booking (409), checkout session creation, payment reuse, fake-session verification, webhook misconfiguration (503), doctor approve/decline/complete rules, slot release and re-booking, reviews (create/duplicate/edit/delete + rating recalc), admin user/role/block rules, doctor draft profile creation and verification checklist, admin payments + refund, receipt access control, and patient cancel/delete rules. Result: **93 passed, 0 failed**.
 - After testing, the seeded demo state was regenerated: 8 doctors, 3 patients, 31 appointments, 27 payments, 24 reviews.
-- Webhooks require `STRIPE_WEBHOOK_SECRET` (e.g. from `stripe listen`); untested without it, the endpoint intentionally returns 503.
+- A **security probe (153 checks, all passing)** covered: `401` on all 39 protected routes without a token; `401` for garbage, tampered-payload and `alg:none` JWTs; the full patient/doctor/admin role matrix (`403` outside each role); blocked privilege escalation through `PATCH /api/users/me` and `POST /api/users/sync`; ownership `403`s for appointments, payments, receipts and reviews; unsigned webhook rejection; public payloads exposing no `email`/`userId`/`patientId`/`patientEmail`/`doctorUserId`/secrets; the availability guard (`409` when removing a day/slot with an upcoming appointment); image URL validation (`javascript:`/`data:`/`http:` ignored, `https://` saved); and immediate rejection of a blocked user's existing JWT. The probe's throwaway accounts were deleted afterwards. Residual recommendations: add rate limiting and security headers (`helmet`) before production.
+- Webhooks require `STRIPE_WEBHOOK_SECRET` (e.g. from `stripe listen`); without it the endpoint intentionally returns 503. Only sessions with `payment_status === "paid"` are confirmed by webhooks (including `checkout.session.async_payment_succeeded`).
 
 ### Notable bugs found and fixed during development
 
@@ -278,7 +279,7 @@ Database: **`MediBook`**. The Express app owns `doctors`, `appointments`, `payme
 - Root directory: this folder. Build: `npm install`. Start: `npm start`.
 - Set all environment variables from the table above. `PORT` is usually provided by the host.
 - Set `CLIENT_URL` to the exact deployed frontend origin (e.g. `https://your-client.vercel.app`).
-- Add a Stripe webhook endpoint `https://your-api-host/api/payments/webhook` (events: `checkout.session.completed`, `checkout.session.expired`) and put its signing secret in `STRIPE_WEBHOOK_SECRET`.
+- Add a Stripe webhook endpoint `https://your-api-host/api/payments/webhook` (events: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired`) and put its signing secret in `STRIPE_WEBHOOK_SECRET`.
 - Allow your host's IPs in MongoDB Atlas network access.
 
 ---
