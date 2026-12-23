@@ -2,7 +2,7 @@
 
 The backend for **MediBook**, a doctor appointment booking platform. One readable `index.js` (~2,800 commented lines) exposes a REST API with JWT authentication (verified with `jose` against Better Auth's JWKS), role-based authorization, booking logic with a database-level double-booking guard, Stripe Checkout payments with webhooks, reviews, dashboards statistics, admin tools and ImgBB image uploads.
 
-> Frontend repository: **MediBook Client** (Next.js 16 + Better Auth). It runs on `http://localhost:3000`; this API runs on `http://localhost:5000`.
+> Frontend repository: [MediBook Client](https://github.com/tanbeen-apurbo/medibook-client) (Next.js 16 + Better Auth). It runs on `http://localhost:3000`; this API runs on `http://localhost:5000`.
 > New to the stack? Read **[LEARNING_GUIDE.md](./LEARNING_GUIDE.md)** for concepts, a stage-by-stage build walkthrough (A–F), testing notes and interview Q&A.
 
 ---
