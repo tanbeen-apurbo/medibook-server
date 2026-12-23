@@ -207,6 +207,13 @@ function cleanText(value, maxLength = 2000) {
   return value.trim().slice(0, maxLength);
 }
 
+// Profile photos are public https links (for example the URL returned by
+// ImgBB). Reject data:, javascript: and any non-https value.
+function cleanImageUrl(value) {
+  const url = cleanText(value, 500);
+  return /^https:\/\/[^\s]+$/i.test(url) ? url : "";
+}
+
 function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -504,6 +511,10 @@ app.post("/api/users/sync", verifyToken, async (req, res) => {
 
     if (!user.status) update.status = "active";
 
+    // Optional profile photo uploaded to ImgBB during registration.
+    const image = cleanImageUrl(req.body?.image);
+    if (image) update.image = image;
+
     await users.updateOne({ _id: req.user.id }, { $set: update });
 
     const freshUser = await users.findOne({ _id: req.user.id });
@@ -566,7 +577,7 @@ app.patch("/api/users/me", verifyToken, async (req, res) => {
   try {
     const name = cleanText(req.body?.name, 120);
     const phone = cleanText(req.body?.phone, 30);
-    const image = cleanText(req.body?.image, 500);
+    const image = cleanImageUrl(req.body?.image);
 
     if (!name) return sendError(res, 400, "Name is required.");
 
@@ -2633,14 +2644,25 @@ app.post("/api/uploads/image", verifyToken, async (req, res) => {
 
     const image = req.body?.image;
 
-    if (typeof image !== "string" || !image.startsWith("data:image/")) {
-      return sendError(res, 400, "Please send a valid image.");
+    if (
+      typeof image !== "string" ||
+      !/^data:image\/(?:png|jpe?g|webp);base64,/i.test(image)
+    ) {
+      return sendError(res, 400, "Please send a PNG, JPG or WebP image.");
     }
 
-    const base64 = image.split(",")[1];
+    const base64 = image.slice(image.indexOf(",") + 1).replace(/\s+/g, "");
 
-    if (!base64 || base64.length > 3_000_000) {
-      return sendError(res, 400, "Image is too large. Please use one under 2 MB.");
+    if (
+      !base64 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(base64) ||
+      base64.length > 3_000_000
+    ) {
+      return sendError(
+        res,
+        400,
+        "That image is too large or invalid. Please use one under 2 MB.",
+      );
     }
 
     const form = new FormData();
