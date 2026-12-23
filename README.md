@@ -78,7 +78,7 @@ Seed output: **8 verified doctors, 3 patients, 31 appointments, 27 payments, 24 
 | `ADMIN_EMAILS` | ✅ | `admin@medibook.com` | Comma-separated emails auto-promoted to admin |
 | `STRIPE_SECRET_KEY` | ✅ | `sk_test_...` | Stripe **test** secret key |
 | `STRIPE_WEBHOOK_SECRET` | optional | `whsec_...` | Webhook signing secret. Without it `POST /api/payments/webhook` returns 503 |
-| `IMGBB_API_KEY` | optional | — | Enables `POST /api/uploads/image`; without it uploads return 503 |
+| `IMGBB_API_KEY` | optional | — | Enables `POST /api/uploads/image`; without it uploads return 503. ImgBB may also reject a key/network with `code 103` — registration still succeeds without a photo |
 
 `.env` is git-ignored. Commit only `.env.example`.
 
@@ -158,7 +158,7 @@ Base URL: `http://localhost:5000`. Errors: `{ "message": "..." }`. List endpoint
 | PATCH | `/api/appointments/:id` | Patient (owner) | Edit own `pending` appointment (re-checks the slot) |
 | PATCH | `/api/appointments/:id/cancel` | Patient (owner) / Admin | Cancel (releases the slot, `cancelledBy`); a paid appointment stays paid until refunded by an admin |
 | PATCH | `/api/appointments/:id/status` | Doctor (owner) / Admin | `approved` (pending + paid only), `declined` (releases slot), `completed` (approved and only after date/time) |
-| DELETE | `/api/appointments/:id` | Patient (owner) / Admin | Patient may delete only cancelled/declined/completed records |
+| DELETE | `/api/appointments/:id` | Patient (owner) only | Delete own appointment; only `cancelled` or `declined` records |
 
 ### Payments
 
@@ -181,7 +181,7 @@ Base URL: `http://localhost:5000`. Errors: `{ "message": "..." }`. List endpoint
 | GET | `/api/stats/patient` | Patient | Patient dashboard stats |
 | GET | `/api/stats/doctor` | Doctor | Doctor dashboard stats + 6-month chart data |
 | GET | `/api/stats/admin` | Admin | Admin dashboard stats (revenue by month, status breakdown, etc.) |
-| POST | `/api/uploads/image` | A | `{ image: "data:image/...;base64,..." }` → uploaded to ImgBB, returns URL |
+| POST | `/api/uploads/image` | A | `{ image: "data:image/png\|jpeg\|webp;base64,..." }` (max ~2 MB) → uploaded to ImgBB, returns `{ url }`; other formats/oversized images → 400; used by registration and the doctor profile photo |
 | GET | `/api/notifications` | A | Own notifications |
 | PATCH | `/api/notifications/read-all` | A | Mark all own notifications read |
 

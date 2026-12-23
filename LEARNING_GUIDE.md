@@ -206,6 +206,7 @@ It gives every page the same loading / error / success behavior and a `reload({ 
   1. A Client Component calling `useParams()` or `useSearchParams()` must be inside `<Suspense>`. That's why `doctors/[id]`, `book/[doctorId]`, `payment/receipt/[id]`, `login`, `register` wrap their inner component in `<Suspense>`. The small Server Component `page.js` gives Suspense a place to live and also exports page `metadata`.
   2. Don't call `new Date()` or `Math.random()` while a component renders during prerender. Our footer simply says "© MediBook. All rights reserved." instead of computing a year.
   3. Suspense fallbacks use skeleton UI so the static shell looks good immediately.
+  4. **Instant-navigation validation (`instant-unrendered-segment`)**: Next.js 16.3+ validates that every segment can render instantly and warns when a segment was dropped from rendering. `DashboardShell` is a Client Component that shows a spinner until `/api/users/me` answers, so it does not render `{children}` during prerender. Each dashboard route therefore keeps a small Server Component `page.js` that exports `export const instant = false` and renders a Client Component (`PatientOverviewClient.jsx`, `AdminUsersClient.jsx`, …). This is the fix recommended in Next's docs for Client Component pages: it opts those segments out of validation without disabling validation for the rest of the app. `export const instant` cannot be placed in a `'use client'` file.
 - **Hydration mismatch**: if server HTML and first client render differ, React warns. Our theme avoids this: a tiny inline script in `layout.js` sets the `dark` class on `<html>` **before** first paint (no flash), and components read theme state only after mount where needed.
 - **Tailwind CSS v4**: utility classes in `className`, plus design tokens defined with `@theme` in `src/app/globals.css`. Custom component classes (`.btn`, `.card`, `.input`, `.select`, `.badge`) are defined once; `.input`/`.select` rules are duplicated on purpose because Tailwind v4 does not allow `@apply` of another custom component class.
 - **Next 16 + ESLint 10**: `eslint-config-next` includes new React Compiler rules (`react-hooks/set-state-in-effect`, `react-hooks/refs`, `react-hooks/use-memo`, `react-hooks/immutability`). They flag patterns this app uses widely (fetching in effects, syncing forms from loaded data, refs for latest values). `eslint.config.mjs` downgrades those four to `"warn"` with an explanatory comment so real errors still fail the lint, while `npm run lint` passes with warnings.
@@ -224,6 +225,7 @@ It gives every page the same loading / error / success behavior and a `reload({ 
 
 - **Validate on the client** for fast feedback (required fields, fee range, slot selection) — in `src/lib/validation.js` and inside forms.
 - **Validate again on the server** (`cleanText`, `isValidEmail`, `isValidDateString`, `isValidTime`, enum checks, numeric ranges) because clients can be bypassed with curl/Postman.
+- **Profile images**: `POST /api/uploads/image` requires a valid JWT, accepts only `data:image/(png|jpeg|webp);base64,...` payloads under ~3,000,000 base64 characters, and keeps `IMGBB_API_KEY` on the server. URLs saved to `user.image` must be `https://` links (`cleanImageUrl` in `index.js`), so `data:` or `javascript:` values are rejected.
 - **Never trust ids from the client**: always look up the real record and check its owner (`sameId(appointment.patientId, req.user.id)`).
 - **Mass-assignment protection**: routes read only allow-listed fields from `req.body`; nobody can set `role: "admin"` or `status: "paid"` through a profile update.
 - **Secrets only in `.env`** (ignored by git). `.env.example` documents variable names.
@@ -388,6 +390,7 @@ Each stage has a **goal**, **what exists**, **files to read**, and **how to chec
 - `GET /api/admin/appointments` (status + paymentStatus + search + sort + pagination).
 - `GET /api/admin/payments` (status + search + sort + pagination + `totals` grouped by status), `POST /api/admin/payments/:id/refund`.
 - Bonus: `POST /api/uploads/image` (multipart-free JSON `{ image: "data:image/...;base64,..." }` proxied to ImgBB with `IMGBB_API_KEY`), `GET /api/notifications`, `PATCH /api/notifications/read-all`.
+- **Registration photo flow**: `register/page.js` previews the chosen photo locally (JPG/PNG/WebP, max 2 MB), creates the account with Better Auth, uploads the data URL to `/api/uploads/image` using the new session's JWT, and sends the returned `https://` URL with `{ requestedRole, image }` to `/api/users/sync`. If ImgBB fails, the account is still created and a toast explains that the optional photo was skipped.
 
 **What was built (frontend dashboards)**
 - `DashboardShell`: sidebar (role-specific links), top bar with notifications + theme toggle + profile, mobile drawer, session check that redirects blocked users to `/blocked`.
@@ -433,6 +436,8 @@ Each stage has a **goal**, **what exists**, **files to read**, and **how to chec
 | API end-to-end | Node script calling the live Express API + Better Auth (93 assertions) | ✅ 93 passed, 0 failed |
 | Lint | `npm run lint` in client | ✅ 0 errors, 22 warnings (intentional) |
 | Production build | `npm run build` in client | ✅ success, 27 routes |
+| Dashboard segments (instant navigation) | Signed-in GET on all 14 dashboard URLs while reading `next dev` output | ✅ all 200, zero `instant-unrendered-segment` warnings after the `instant = false` wrappers |
+| Registration photo endpoint | `POST /api/uploads/image` with a QA user | ⚠️ Auth + validation pass (bad image → 400); ImgBB itself replied `502` / `code 103` ("You have been forbidden to use this website") for the current key/network, so live upload needs an ImgBB key ImgBB accepts |
 | Public pages | HTTP GET while dev server runs | `/`, `/doctors`, `/doctors/:id`, `/login`, `/register`, `/blocked`, `/payment/cancel` → 200 |
 | Protected pages | HTTP GET while signed out | `/dashboard*`, `/book/*`, `/payment/success`, `/payment/receipt/*` → 307 to `/login?next=...` |
 | Seed | `npm run seed` | 8 doctors, 3 patients, 31 appointments, 27 payments, 24 reviews |
@@ -451,7 +456,7 @@ Each stage has a **goal**, **what exists**, **files to read**, and **how to chec
 1. `cd MediBook-Client/medibook-client && npm run dev` (terminal 1)
 2. `cd MediBook-Server && npm run seed && npm run dev` (terminal 2)
 3. Open `http://localhost:3000`, toggle dark mode, reload — theme persists with no flash.
-4. Register a new patient account → you land on the patient dashboard with empty states. Book an appointment.
+4. Register a new patient account (optionally add a profile photo) → you land on the patient dashboard with empty states. Book an appointment.
 5. Pay with `4242 4242 4242 4242`. Land on success page; receipt opens; print preview looks clean.
 6. Sign in as the doctor → approve the paid appointment.
 7. Sign in as the patient → cancel another appointment, review a completed visit.
